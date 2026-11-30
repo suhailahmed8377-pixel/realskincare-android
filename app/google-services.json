@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "594992198753",
+    "project_id": "realskincare-in",
+    "storage_bucket": "realskincare-in.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:594992198753:android:d62a6b3f1c218d127ae620",
+        "android_client_info": {
+          "package_name": "realskincare.in"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB_20GsJ8AB7oidRzSREYJI97XubjyyLB0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

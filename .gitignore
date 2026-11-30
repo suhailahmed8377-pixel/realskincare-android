@@ -1,0 +1,21 @@
+# Created by Antigravity for Android / Firebase workspace
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.jks
+*.keystore
+!debug.keystore
+keystore/
+keystore.properties
+hosting-public/downloads/*.apk
+*.apk
+.firebase/
+firebase-debug.log
+firestore-debug.log

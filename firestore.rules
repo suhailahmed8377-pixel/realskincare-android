@@ -1,0 +1,247 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Firebase Project: realskincare-in
+// Database: (default) (Cloud Firestore Standard edition)
+// Auth Provider: Firebase Authentication (Email/Password enabled)
+//
+// This prototype security rules file assumes the following data structures:
+//
+// Collection: users
+// Document ID: {userId} (MUST match request.auth.uid)
+// Access: Strictly owner-scoped read/create/update (no public or cross-user reads;
+//         client-side delete is disabled by default least-privilege).
+// Fields:
+//   - uid: string (required, immutable, 1-128 chars, MUST equal {userId} and request.auth.uid)
+//   - email: string (required, 5-254 chars, valid email format, MUST equal request.auth.token.email)
+//   - displayName: string | null (optional, if non-null string must be 1-100 chars; omit, null, or FieldValue.delete() if unset)
+//   - skinType: string (required, enum: ['Normal', 'Dry', 'Oily', 'Combination', 'Sensitive'])
+//   - cityClimate: string (required, enum: ['Humid Coastal', 'Dry Heat', 'Hard Water', 'Moderate'])
+//   - createdAt: timestamp (required, immutable, MUST equal request.time / server timestamp on create)
+//   - updatedAt: timestamp (required, MUST equal request.time / server timestamp on create and update, >= createdAt)
+//
+// Subcollection: users/{userId}/routines
+// Document ID: {routineId}
+// Access: Strictly owner-scoped read/create/update/delete.
+//         Parent user document /users/{userId} MUST exist on create.
+//         Supports ordered list query:
+//           db.collection("users").document(uid).collection("routines").orderBy("createdAt", Query.Direction.ASCENDING)
+// Fields:
+//   - id: string (required, immutable, 1-128 chars, MUST equal {routineId})
+//   - uid: string (required, immutable, 1-128 chars, MUST equal {userId} and request.auth.uid)
+//   - title: string (required, 1-80 chars)
+//   - category: string (required, enum: ['Cleanser', 'Treatment', 'Moisturizer', 'Sunscreen'])
+//   - timeOfDay: string (required, enum: ['AM', 'PM'])
+//   - completed: bool (required, MUST be false on create, boolean on update)
+//   - createdAt: timestamp (required, immutable, MUST equal request.time / server timestamp on create)
+//   - updatedAt: timestamp (required, MUST equal request.time / server timestamp on create and update, >= createdAt)
+//
+// All other collections and nested subcollections (/{document=**}):
+//   - Explicitly denied until their schemas and access patterns are implemented.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the resource path (for user-owned documents)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if user is owner based on existing document's uid field
+    function isDocOwner() {
+      return isAuthenticated() &&
+             'uid' in resource.data &&
+             request.auth.uid == resource.data.uid;
+    }
+
+    // Verify UID hasn't been tampered with on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             ('uid' in resource.data && request.resource.data.uid == resource.data.uid);
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate required string field length
+    function validStringLength(field, minLen, maxLen) {
+      return field in request.resource.data &&
+             request.resource.data[field] is string &&
+             request.resource.data[field].size() >= minLen &&
+             request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate optional/nullable string field (if present and non-null, must be string within bounds)
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             request.resource.data[field] == null ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() >= minLen &&
+              request.resource.data[field].size() <= maxLen);
+    }
+
+    // Validate string value is within an allowed enum list
+    function isValidEnum(value, allowedValues) {
+      return value is string && value in allowedValues;
+    }
+
+    // Validate email format and RFC 5321 max length
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 5 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Verify email matches the authenticated user's Firebase Auth token email claim
+    function matchesAuthEmail(email) {
+      return 'email' in request.auth.token &&
+             request.auth.token.email is string &&
+             email == request.auth.token.email;
+    }
+
+    // Validate that a timestamp equals the server request timestamp (FieldValue.serverTimestamp())
+    function isServerTimestamp(ts) {
+      return ts is timestamp && ts == request.time;
+    }
+
+    // ===============================================================
+    // Domain Validators (CRITICAL: Used in both create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      let requiredFields = ['uid', 'email', 'skinType', 'cityClimate', 'createdAt', 'updatedAt'];
+      let allowedFields = ['uid', 'email', 'displayName', 'skinType', 'cityClimate', 'createdAt', 'updatedAt'];
+      let validSkinTypes = ['Normal', 'Dry', 'Oily', 'Combination', 'Sensitive'];
+      let validClimates = ['Humid Coastal', 'Dry Heat', 'Hard Water', 'Moderate'];
+
+      return hasRequiredFields(requiredFields) &&
+             hasOnlyAllowedFields(allowedFields) &&
+             validStringLength('uid', 1, 128) &&
+             data.uid == request.auth.uid &&
+             isValidEmail(data.email) &&
+             matchesAuthEmail(data.email) &&
+             isValidOptionalString('displayName', 1, 100) &&
+             isValidEnum(data.skinType, validSkinTypes) &&
+             isValidEnum(data.cityClimate, validClimates) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp &&
+             data.updatedAt >= data.createdAt;
+    }
+
+    function isValidRoutineStep(data, userId, routineId) {
+      let requiredFields = ['id', 'uid', 'title', 'category', 'timeOfDay', 'completed', 'createdAt', 'updatedAt'];
+      let allowedFields = ['id', 'uid', 'title', 'category', 'timeOfDay', 'completed', 'createdAt', 'updatedAt'];
+      let validCategories = ['Cleanser', 'Treatment', 'Moisturizer', 'Sunscreen'];
+      let validTimes = ['AM', 'PM'];
+
+      return hasRequiredFields(requiredFields) &&
+             hasOnlyAllowedFields(allowedFields) &&
+             validStringLength('id', 1, 128) &&
+             data.id == routineId &&
+             validStringLength('uid', 1, 128) &&
+             data.uid == userId &&
+             data.uid == request.auth.uid &&
+             validStringLength('title', 1, 80) &&
+             isValidEnum(data.category, validCategories) &&
+             isValidEnum(data.timeOfDay, validTimes) &&
+             data.completed is bool &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp &&
+             data.updatedAt >= data.createdAt;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // User Profile Documents (/users/{userId})
+    // Strict PII protection: only the authenticated owner can read, create, or update
+    // their own profile. Blanket collection reads and cross-user access are denied.
+    // No privilege/role fields are allowed in user documents.
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidUser(request.resource.data) &&
+                       uidUnchanged() &&
+                       request.resource.data.uid == userId &&
+                       isServerTimestamp(request.resource.data.createdAt) &&
+                       isServerTimestamp(request.resource.data.updatedAt);
+
+      allow update: if isOwner(userId) &&
+                       isDocOwner() &&
+                       isValidUser(request.resource.data) &&
+                       uidNotModified() &&
+                       areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+                       isServerTimestamp(request.resource.data.updatedAt);
+
+      // Client-side profile deletion is disabled by default (least privilege).
+      // Handle account deletion server-side via Admin SDK / Cloud Functions if needed.
+      allow delete: if false;
+
+      // Skincare Routine Subcollection (/users/{userId}/routines/{routineId})
+      // Strictly owner-scoped read, create (single or batch), update (toggle), and delete.
+      // Supports ordered queries by createdAt ascending without requiring a uid filter.
+      match /routines/{routineId} {
+        allow read: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         exists(/databases/$(database)/documents/users/$(userId)) &&
+                         isValidRoutineStep(request.resource.data, userId, routineId) &&
+                         uidUnchanged() &&
+                         request.resource.data.completed == false &&
+                         isServerTimestamp(request.resource.data.createdAt) &&
+                         isServerTimestamp(request.resource.data.updatedAt);
+
+        allow update: if isOwner(userId) &&
+                         isDocOwner() &&
+                         isValidRoutineStep(request.resource.data, userId, routineId) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['id', 'uid', 'createdAt']) &&
+                         isServerTimestamp(request.resource.data.updatedAt);
+
+        allow delete: if isOwner(userId) && isDocOwner();
+      }
+    }
+
+    // ===============================================================
+    // Default Deny (Fallback for all other paths & subcollections)
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
